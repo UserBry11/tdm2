@@ -10,7 +10,6 @@ permissions:
   contents: read
 
 env:
-  # Must be all-lowercase for Docker / GHCR
   IMAGE_NAME: ghcr.io/userbry11/tdm2-app
 
 jobs:
@@ -20,9 +19,10 @@ jobs:
     permissions:
       contents: read
       checks: write
-      packages: ${{ github.event_name == 'push' && 'write' || 'read' }}
+      packages: write
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
-    # Ephemeral backing services for the container health smoke test
     services:
       postgres:
         image: postgres:17-alpine
@@ -99,9 +99,7 @@ jobs:
 
       # 6. Run SonarCloud static code analysis & enforce Quality Gate
       - name: SonarCloud Static Analysis & Quality Gate
-        if: ${{ secrets.SONAR_TOKEN != '' }}
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        if: env.SONAR_TOKEN != ''
         run: >
           ./mvnw sonar:sonar -B
           -Dsonar.projectKey=UserBry11_tdm2
