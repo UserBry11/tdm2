@@ -1,0 +1,105 @@
+name: TDM2 PRODUCTION CI PIPELINE
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+env:
+  #Must be all-lowercase for Docker/GHCR
+  IMAGE_NAME: ghcr.io/userbry11/tdm2-app
+
+jobs:
+  build-test-scan-publish:
+    name: Build, Test, Analyze, Scan & Publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      packages: ${{github.event_name=='push' && 'write' || 'read' }}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    env:
+      POSTGRES_DB: tdm2_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - 5432:5432
+    options: >-
+      --health-cmd pg_isready
+      --health-interval 5s
+      --health-timeout 5s
+      --health-retries 5
+  redis:
+    image: redis:7-alpine
+    ports:
+      - 6379:6379
+
+  kafka:
+    image: apache/kafka:3.9.0
+    ports:
+      - 9092:9092
+    env:
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker, controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache SonarCloud packages
+        uses: actions/cache@4
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+          restore-keys: ${{ runner.os }}-sonar
+
+      - name: Run Tests & Generate JaCoCo Coverage
+        run: ./mvnw clean verify -B
+
+      - name: Publish Test Reports
+        uses: dorny/test-reporter@v1
+        if: always()
+        with:
+          name: JUnit & Integration Test Results
+          path: target/*-reports/*.xml
+          reporter: java-junit
+
+      - name: SonarCloud Static Analysis & Quality Gate
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+        run: >
+          ./mvnw sonar:sonar -B
+          -Dsonar.projectKey=
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Run Maven Unit Tests
+        run: ./mvnw clean test -B
+
+      - name: Verify Docker Image Build
+        run: docker build -t tdm2-app:ci-test .
