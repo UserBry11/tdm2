@@ -1,4 +1,4 @@
-name: TDM2 PRODUCTION CI PIPELINE
+name: TDM2 Production CI Pipeline
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  #Must be all-lowercase for Docker/GHCR
+  # Must be all-lowercase for Docker / GHCR
   IMAGE_NAME: ghcr.io/userbry11/tdm2-app
 
 jobs:
@@ -20,61 +20,75 @@ jobs:
     permissions:
       contents: read
       checks: write
-      packages: ${{github.event_name=='push' && 'write' || 'read' }}
+      packages: ${{ github.event_name == 'push' && 'write' || 'read' }}
 
-services:
-  postgres:
-    image: postgres:17-alpine
-    env:
-      POSTGRES_DB: tdm2_db
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
-    ports:
-      - 5432:5432
-    options: >-
-      --health-cmd pg_isready
-      --health-interval 5s
-      --health-timeout 5s
-      --health-retries 5
-  redis:
-    image: redis:7-alpine
-    ports:
-      - 6379:6379
+    # Ephemeral backing services for the container health smoke test
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: tdm2_db
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
 
-  kafka:
-    image: apache/kafka:3.9.0
-    ports:
-      - 9092:9092
-    env:
-      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
-      KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker, controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+
+      kafka:
+        image: apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+        env:
+          CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
 
     steps:
-      - name: Checkout source code
+      # 1. Checkout full Git history (required for SonarCloud new-code analysis)
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # 2. Set up Java 21 + cache Maven packages
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      # 3. Cache SonarCloud scanner packages
       - name: Cache SonarCloud packages
-        uses: actions/cache@4
+        uses: actions/cache@v4
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
           restore-keys: ${{ runner.os }}-sonar
 
+      # 4. Run unit & integration tests + generate JaCoCo coverage report
       - name: Run Tests & Generate JaCoCo Coverage
         run: ./mvnw clean verify -B
 
+      # 5. Publish clickable JUnit & Failsafe test reports on PRs and commits
       - name: Publish Test Reports
         uses: dorny/test-reporter@v1
         if: always()
@@ -83,23 +97,85 @@ services:
           path: target/*-reports/*.xml
           reporter: java-junit
 
+      # 6. Run SonarCloud static code analysis & enforce Quality Gate
       - name: SonarCloud Static Analysis & Quality Gate
+        if: ${{ secrets.SONAR_TOKEN != '' }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-
         run: >
           ./mvnw sonar:sonar -B
-          -Dsonar.projectKey=
+          -Dsonar.projectKey=UserBry11_tdm2
+          -Dsonar.organization=userbry11
+          -Dsonar.host.url=https://sonarcloud.io
+          -Dsonar.qualitygate.wait=true
 
-      - name: Set up Java 21 (Temurin)
-        uses: actions/setup-java@v4
+      # 7. Scan Maven dependencies in pom.xml for HIGH/CRITICAL CVEs
+      - name: Scan Maven Dependencies (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
-          java-version: '21'
-          distribution: 'temurin'
-          cache: 'maven'
+          scan-type: 'fs'
+          scan-ref: '.'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: true
+          exit-code: '1'
 
-      - name: Run Maven Unit Tests
-        run: ./mvnw clean test -B
+      # 8. Set up Docker Buildx for fast layer caching
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Verify Docker Image Build
-        run: docker build -t tdm2-app:ci-test .
+      # 9. Build Docker image once and load into local Docker daemon
+      - name: Build Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 10. Start container against CI services and verify /actuator/health responds
+      - name: Container Health Smoke Test
+        run: |
+          docker run -d --name smoke-app --network host \
+            -e SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:5432/tdm2_db \
+            -e SPRING_DATASOURCE_USERNAME=postgres \
+            -e SPRING_DATASOURCE_PASSWORD=password \
+            -e SPRING_KAFKA_BOOTSTRAP_SERVERS=localhost:9092 \
+            -e SPRING_DATA_REDIS_HOST=localhost \
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          trap "docker logs smoke-app || true; docker rm -f smoke-app" EXIT
+          for i in {1..20}; do
+            if curl -fsS http://localhost:8080/actuator/health; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Container failed health check"
+          exit 1
+
+      # 11. Scan built container image for OS/JAR vulnerabilities
+      - name: Scan Container Image (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: 'table'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # 12. Log in to GitHub Container Registry (on main/master pushes only)
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 13. Push the exact verified image digest to GHCR (on main/master pushes only)
+      - name: Push Verified Image to GHCR
+        if: github.event_name == 'push'
+        run: |
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} ${{ env.IMAGE_NAME }}:latest
+          docker push ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          docker push ${{ env.IMAGE_NAME }}:latest
