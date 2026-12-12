@@ -101,7 +101,7 @@ jobs:
       - name: SonarCloud Static Analysis & Quality Gate
         if: env.SONAR_TOKEN != ''
         run: >
-          ./mvnw sonar:sonar -B
+          ./mvnw org.sonarsource.scanner.maven:sonar-maven-plugin:5.0.0.4389:sonar -B
           -Dsonar.projectKey=UserBry11_tdm2
           -Dsonar.organization=userbry11
           -Dsonar.host.url=https://sonarcloud.io
