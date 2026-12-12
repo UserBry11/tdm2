@@ -6,8 +6,9 @@ RUN mvn dependency:go-offline -B
 COPY src ./src
 RUN mvn clean package -DskipTests
 
-# Stage 2: Run only the compiled JAR in a lightweight Java 21 runtime image
+# Stage 2: Run only the compiled JAR in a patched lightweight Java 21 runtime image
 FROM eclipse-temurin:21-jre-alpine
+RUN apk update && apk upgrade --no-cache
 WORKDIR /app
 COPY --from=build /app/target/*.jar app.jar
 EXPOSE 8080
